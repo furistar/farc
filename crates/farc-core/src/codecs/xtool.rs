@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::mem::MaybeUninit;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::codec::{CodecDecoder, CodecInfo, CodecKind, LzmaCodec};
@@ -409,6 +410,7 @@ fn restore_stream(
     ext: Option<&[u8]>,
     sh: StreamHeader,
     legacy_v05: bool,
+    learned: &AtomicUsize,
 ) -> Result<Vec<u8>> {
     let old_size = sh.old_size as usize;
     match family {
@@ -434,7 +436,7 @@ fn restore_stream(
                 other => Err(FarcError::UnsupportedCodec(format!("xtool:zlib_sub_{other}"))),
             }
         }
-        RestorerFamily::Lz4 => restore_lz4(input, ext, old_size, sh.option, legacy_v05),
+        RestorerFamily::Lz4 => restore_lz4(input, ext, old_size, sh.option, legacy_v05, learned),
         RestorerFamily::Zstd => restore_zstd(input, old_size, sh.option),
         RestorerFamily::Unsupported(id) => Err(FarcError::UnsupportedCodec(format!(
             "xtool:codec_id_{id}"
@@ -468,9 +470,70 @@ fn decode_xtool_patch(patch: &[u8], base: &[u8], expected_size: usize) -> Result
     Ok(out)
 }
 
-/// liblz4 release XTool's `liblz4.dll` was built from, learned from the first stream whose
-/// recompression matches exactly (Dredge ships 1.8.3). Index into [`Lz4Version::ALL`].
-static LZ4_VERSION_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+/// Sentinel for "liblz4 version not learned yet" in per-stream learned-version atomics.
+/// The version (index into [`Lz4Version::ALL`]) is learned deterministically, in stream
+/// order, from the first discriminating unpatched LZ4 entry (see `pump_chunks`); patched
+/// entries are only dispatched after learning, because patched restores have no size
+/// validation to recover from a wrong-version recompression.
+const LZ4_VERSION_UNKNOWN: usize = usize::MAX;
+
+
+/// Recompress `input` with one liblz4 version, per the sub-codec selected by `option`.
+fn lz4_compress_for_option(
+    input: &[u8],
+    option: i32,
+    legacy_v05: bool,
+    version: super::lz4::Version,
+) -> Result<Vec<u8>> {
+    use super::lz4;
+    let sub = if legacy_v05 { get_bits(option, 0, 5) } else { get_bits(option, 0, 3) };
+    Ok(match sub {
+        0 => {
+            let (accel, block_kb) = if legacy_v05 {
+                (1, 0)
+            } else {
+                (get_bits(option, 7, 7).max(1), get_bits(option, 15, 13).max(0) as usize)
+            };
+            lz4::compress_fast(input, accel, block_kb, version)
+        }
+        1 => {
+            let (level, block_kb) = if legacy_v05 {
+                (get_bits(option, 5, 7), 0)
+            } else {
+                (get_bits(option, 3, 4), get_bits(option, 15, 13).max(0) as usize)
+            };
+            lz4::compress_hc(input, level, block_kb, version)
+        }
+        2 => {
+            let level = get_bits(option, 3, 4);
+            let block_mode = get_bits(option, 14, 1).max(0) as u32;
+            let block_size_id = (get_bits(option, 15, 13).max(0) as u32).saturating_add(4);
+            lz4::compress_frame(input, level, block_size_id, block_mode, version).unwrap_or_default()
+        }
+        other => return Err(FarcError::UnsupportedCodec(format!("xtool:lz4_sub_{other}"))),
+    })
+}
+
+/// Classify a top-level entry for LZ4 version learning.
+/// `Plain` = unpatched, non-nested, non-extended LZ4 entry usable as a learning sample.
+/// `HoldForLearned` = must not be restored until the LZ4 version is learned.
+#[derive(PartialEq, Clone, Copy)]
+enum Lz4EntryClass {
+    Plain,
+    HoldForLearned,
+    Other,
+}
+
+fn classify_lz4_entry(method: &str, sh: &StreamHeader) -> Lz4EntryClass {
+    if resolve_codec_family(sh.codec, method) != RestorerFamily::Lz4 {
+        return Lz4EntryClass::Other;
+    }
+    if (sh.kind & NESTED_STREAM) != 0 || get_bits(sh.option, 31, 1) == 1 {
+        Lz4EntryClass::HoldForLearned
+    } else {
+        Lz4EntryClass::Plain
+    }
+}
 
 /// Pure-Rust port of `PrecompLZ4.pas::LZ4Restore` (`lz4`, `lz4hc`, `lz4f` + optional patch).
 ///
@@ -478,53 +541,31 @@ static LZ4_VERSION_HINT: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// between releases, so unpatched streams try the last matching release first and then the
 /// others until the size matches (the archive CRC validates the result). Patched streams
 /// carry no size check and use the learned release.
-fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32, legacy_v05: bool) -> Result<Vec<u8>> {
+fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32, legacy_v05: bool, learned: &AtomicUsize) -> Result<Vec<u8>> {
     use super::lz4::{self, Version as Lz4Version};
-    use std::sync::atomic::Ordering;
-    let sub = if legacy_v05 { get_bits(option, 0, 5) } else { get_bits(option, 0, 3) };
-    let compress = |version: Lz4Version| -> Result<Vec<u8>> {
-        Ok(match sub {
-            0 => {
-                // LZ4_CODEC: acceleration = bits[7..14], block_kb = bits[15..28]
-                let (accel, block_kb) = if legacy_v05 {
-                    (1, 0)
-                } else {
-                    (get_bits(option, 7, 7).max(1), get_bits(option, 15, 13).max(0) as usize)
-                };
-                lz4::compress_fast(input, accel, block_kb, version)
-            }
-            1 => {
-                // LZ4HC_CODEC: level = bits[3..7], block_kb = bits[15..28]
-                let (level, block_kb) = if legacy_v05 {
-                    (get_bits(option, 5, 7), 0)
-                } else {
-                    (get_bits(option, 3, 4), get_bits(option, 15, 13).max(0) as usize)
-                };
-                lz4::compress_hc(input, level, block_kb, version)
-            }
-            2 => {
-                // LZ4F_CODEC: level = bits[3..7], blockMode = bit 14, blockSizeID = bits[15..28] + 4
-                let level = get_bits(option, 3, 4);
-                let block_mode = get_bits(option, 14, 1).max(0) as u32;
-                let block_size_id = (get_bits(option, 15, 13).max(0) as u32).saturating_add(4);
-                lz4::compress_frame(input, level, block_size_id, block_mode, version).unwrap_or_default()
-            }
-            other => return Err(FarcError::UnsupportedCodec(format!("xtool:lz4_sub_{other}"))),
-        })
+    let compress = |version: Lz4Version| lz4_compress_for_option(input, option, legacy_v05, version);
+    let learned_idx = learned.load(Ordering::Relaxed);
+    let first_idx = if learned_idx != LZ4_VERSION_UNKNOWN {
+        learned_idx.min(Lz4Version::ALL.len() - 1)
+    } else {
+        1
     };
-    let hint = LZ4_VERSION_HINT.load(Ordering::Relaxed).min(Lz4Version::ALL.len() - 1);
-    let mut recompressed = compress(Lz4Version::ALL[hint])?;
-    if get_bits(option, 31, 1) == 0 && recompressed.len() != old_size {
-        for (i, &v) in Lz4Version::ALL.iter().enumerate() {
-            if i == hint {
-                continue;
+    let mut recompressed = compress(Lz4Version::ALL[first_idx])?;
+    if get_bits(option, 31, 1) == 0 {
+        if recompressed.len() != old_size {
+            for (i, &v) in Lz4Version::ALL.iter().enumerate() {
+                if i == first_idx {
+                    continue;
+                }
+                let cand = compress(v)?;
+                if cand.len() == old_size {
+                    learned.store(i, Ordering::Relaxed);
+                    recompressed = cand;
+                    break;
+                }
             }
-            let cand = compress(v)?;
-            if cand.len() == old_size {
-                LZ4_VERSION_HINT.store(i, Ordering::Relaxed);
-                recompressed = cand;
-                break;
-            }
+        } else if learned_idx == LZ4_VERSION_UNKNOWN {
+            learned.store(first_idx, Ordering::Relaxed);
         }
     }
 
@@ -550,7 +591,7 @@ fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32, l
 
 /// Split a stream's block slice into (main, ext) and resolve nested XTool chunks, then restore it.
 /// Pure function of its inputs, so streams can be restored on any thread.
-fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader, legacy_v05: bool) -> Result<Vec<u8>> {
+fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader, legacy_v05: bool, learned: &Arc<AtomicUsize>) -> Result<Vec<u8>> {
     let raw_new_size = slice.len();
     let (mut main_bytes, mut ext_bytes): (&[u8], Option<&[u8]>) =
         if (sh.kind & EXTENDED_STREAM) != 0 {
@@ -570,6 +611,7 @@ fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader, legacy_v05: bool)
     let mut nested_out = Vec::new();
     if (sh.kind & NESTED_STREAM) != 0 {
         let mut nested = XToolState::new(method.to_string(), -2, legacy_v05);
+        nested.lz4_learned = Arc::clone(learned);
         nested.dec_chunk(&mut Cursor::new(main_bytes), &mut nested_out, 1)?;
         let n_main = u32::from_le_bytes(nested_out[0..4].try_into().unwrap()) as usize;
         main_bytes = &nested_out[4..4 + n_main];
@@ -582,7 +624,7 @@ fn restore_entry(method: &str, slice: &[u8], sh: StreamHeader, legacy_v05: bool)
     }
 
     let family = resolve_codec_family(sh.codec, method);
-    restore_stream(family, main_bytes, ext_bytes, sh, legacy_v05)
+    restore_stream(family, main_bytes, ext_bytes, sh, legacy_v05, learned)
 }
 
 struct XToolState {
@@ -593,6 +635,8 @@ struct XToolState {
     dd_index1: i32,
     dd_index2: usize,
     dup_store: HashMap<i32, (Vec<u8>, i32)>,
+    /// Learned liblz4 version index (see `LZ4_VERSION_UNKNOWN`); shared with nested states.
+    lz4_learned: Arc<AtomicUsize>,
 }
 
 impl XToolState {
@@ -605,6 +649,7 @@ impl XToolState {
             dd_index1: -1,
             dd_index2: 0,
             dup_store: HashMap::new(),
+            lz4_learned: Arc::new(AtomicUsize::new(LZ4_VERSION_UNKNOWN)),
         }
     }
 
@@ -694,7 +739,7 @@ impl XToolState {
                             "xtool duplicated stream inside nested chunk (depth {depth})"
                         )));
                     }
-                    let restored = restore_entry(&self.method, slice, sh, self.legacy_v05)?;
+                    let restored = restore_entry(&self.method, slice, sh, self.legacy_v05, &self.lz4_learned)?;
                     output.write_all(&restored)?;
                     written += restored.len() as u64;
                 }
@@ -758,12 +803,14 @@ impl XToolState {
         let queue = JobQueue::default();
         let method = self.method.clone();
 
+        let learned_arc = Arc::clone(&self.lz4_learned);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let legacy_v05 = self.legacy_v05;
                 let q = &queue;
                 let m = &method;
-                scope.spawn(move || q.run_worker(m, legacy_v05));
+                let learned = &learned_arc;
+                scope.spawn(move || q.run_worker(m, legacy_v05, learned));
             }
             let res = self.pump_chunks(reader, output, &queue);
             queue.shutdown();
@@ -784,13 +831,97 @@ impl XToolState {
         let mut pending: std::collections::VecDeque<Arc<Chunk>> = Default::default();
         let mut inflight = 0usize;
 
+        // Deterministic LZ4 version learning, in stream order, on this (single) reader
+        // thread: narrow the candidate version set with each plain unpatched LZ4 entry
+        // until exactly one version remains, then publish it. Chunks containing patched
+        // or nested LZ4 entries are held undispatched until learned (patched restores
+        // have no size validation to recover from a wrong-version recompression).
+        let mut lz4_candidates: Vec<usize> = (0..super::lz4::Version::ALL.len()).collect();
+        let mut held: Vec<Arc<Chunk>> = Vec::new();
+        let mut held_bytes = 0usize;
+        let dispatch = |c: &Arc<Chunk>| {
+            c.dispatched.store(true, Ordering::Relaxed);
+            for (idx, entry) in c.entries.iter().enumerate() {
+                if (entry.header.kind & DUPLICATED_STREAM) == 0 {
+                    queue.push(Job { chunk: Arc::clone(c), idx });
+                }
+            }
+        };
+
         let mut stream_count = read_i32_le(reader)?;
         while stream_count >= 0 {
             let chunk = Arc::new(Chunk::read(reader, stream_count as usize, self.legacy_v05)?);
-            for (idx, entry) in chunk.entries.iter().enumerate() {
-                if (entry.header.kind & DUPLICATED_STREAM) == 0 {
-                    queue.push(Job { chunk: Arc::clone(&chunk), idx });
+            if self.lz4_learned.load(Ordering::Relaxed) == LZ4_VERSION_UNKNOWN {
+                for entry in &chunk.entries {
+                    if (entry.header.kind & DUPLICATED_STREAM) != 0
+                        || classify_lz4_entry(&self.method, &entry.header) != Lz4EntryClass::Plain
+                    {
+                        continue;
+                    }
+                    let raw_slice = &chunk.block[entry.range.clone()];
+                    let slice: &[u8] = if (entry.header.kind & EXTENDED_STREAM) != 0 {
+                        if raw_slice.len() < 4 {
+                            continue;
+                        }
+                        let ext_sz = u32::from_le_bytes(
+                            raw_slice[raw_slice.len() - 4..].try_into().unwrap(),
+                        ) as usize;
+                        match raw_slice.len().checked_sub(ext_sz + 4) {
+                            Some(main_sz) => &raw_slice[..main_sz],
+                            None => continue,
+                        }
+                    } else {
+                        raw_slice
+                    };
+                    let old_size = entry.header.old_size as usize;
+                    lz4_candidates.retain(|&i| {
+                        lz4_compress_for_option(
+                            slice,
+                            entry.header.option,
+                            self.legacy_v05,
+                            super::lz4::Version::ALL[i],
+                        )
+                        .map(|b| b.len() == old_size)
+                        .unwrap_or(false)
+                    });
+                    if lz4_candidates.len() == 1 {
+                        self.lz4_learned.store(lz4_candidates[0], Ordering::Relaxed);
+                        break;
+                    }
+                    if lz4_candidates.is_empty() {
+                        // No version matches: stream is corrupt; fall back to the default
+                        // so workers surface the real restore error instead of stalling.
+                        self.lz4_learned.store(1, Ordering::Relaxed);
+                        break;
+                    }
                 }
+            }
+            let learned_now = self.lz4_learned.load(Ordering::Relaxed) != LZ4_VERSION_UNKNOWN;
+            let needs_hold = !learned_now
+                && chunk.entries.iter().any(|e| {
+                    (e.header.kind & DUPLICATED_STREAM) == 0
+                        && classify_lz4_entry(&self.method, &e.header) == Lz4EntryClass::HoldForLearned
+                });
+            if learned_now {
+                dispatch(&chunk);
+                for h in held.drain(..) {
+                    dispatch(&h);
+                }
+                held_bytes = 0;
+            } else if needs_hold && held_bytes + chunk.buffered_bytes() <= (512 << 20) {
+                held.push(Arc::clone(&chunk));
+                held_bytes += chunk.buffered_bytes();
+            } else if needs_hold {
+                // Memory cap while holding for an unpatched sample: give up learning and
+                // use the historical default version (pre-fix behavior).
+                self.lz4_learned.store(1, Ordering::Relaxed);
+                dispatch(&chunk);
+                for h in held.drain(..) {
+                    dispatch(&h);
+                }
+                held_bytes = 0;
+            } else {
+                dispatch(&chunk);
             }
             inflight += chunk.buffered_bytes();
             pending.push_back(chunk);
@@ -800,12 +931,21 @@ impl XToolState {
             }
             stream_count = read_i32_le(reader)?;
 
-            while inflight > MAX_INFLIGHT_BYTES
-                || pending.front().is_some_and(|c| c.is_ready())
-            {
+            while pending.front().is_some_and(|c| {
+                c.dispatched.load(Ordering::Relaxed)
+                    && (inflight > MAX_INFLIGHT_BYTES || c.is_ready())
+            }) {
                 let Some(front) = pending.pop_front() else { break };
                 inflight -= front.buffered_bytes();
                 written += self.write_chunk(&front, output)?;
+            }
+        }
+        if !held.is_empty() {
+            if self.lz4_learned.load(Ordering::Relaxed) == LZ4_VERSION_UNKNOWN {
+                self.lz4_learned.store(1, Ordering::Relaxed);
+            }
+            for h in held.drain(..) {
+                dispatch(&h);
             }
         }
         while let Some(front) = pending.pop_front() {
@@ -877,6 +1017,10 @@ struct Chunk {
     tail: Vec<u8>,
     results: Mutex<Vec<Option<Result<Vec<u8>>>>>,
     ready: Condvar,
+    /// Set when this chunk's jobs have been queued to restore workers. The writer
+    /// must never pop an undispatched chunk (held for LZ4 version learning):
+    /// `take_result` would block forever waiting for a job that was never queued.
+    dispatched: std::sync::atomic::AtomicBool,
 }
 
 impl Chunk {
@@ -912,7 +1056,7 @@ impl Chunk {
         let mut tail = vec![0u8; tail_len];
         reader.read_exact(&mut tail)?;
         let results = Mutex::new((0..entries.len()).map(|_| None).collect());
-        Ok(Self { block, entries, tail, results, ready: Condvar::new() })
+        Ok(Self { block, entries, tail, results, ready: Condvar::new(), dispatched: std::sync::atomic::AtomicBool::new(false) })
     }
 
     fn buffered_bytes(&self) -> usize {
@@ -970,7 +1114,7 @@ impl JobQueue {
         self.available.notify_all();
     }
 
-    fn run_worker(&self, method: &str, legacy_v05: bool) {
+    fn run_worker(&self, method: &str, legacy_v05: bool, learned: &Arc<AtomicUsize>) {
         loop {
             let job = {
                 let mut st = self.state.lock().unwrap();
@@ -986,7 +1130,7 @@ impl JobQueue {
             };
             let entry = &job.chunk.entries[job.idx];
             let slice = &job.chunk.block[entry.range.clone()];
-            let res = restore_entry(method, slice, entry.header, legacy_v05);
+            let res = restore_entry(method, slice, entry.header, legacy_v05, learned);
             job.chunk.store_result(job.idx, res);
         }
     }
@@ -1443,24 +1587,25 @@ pub(crate) mod tests {
 
     #[test]
     fn restore_lz4_fast_hc_frame_and_patched() {
+        let learned_none = AtomicUsize::new(LZ4_VERSION_UNKNOWN);
         let payload = b"XTool LZ4 precompression test payload! ".repeat(64);
 
         // LZ4_CODEC (sub=0, accel=1, block_kb=0)
         let opt_fast: i32 = 0 | (1 << 7);
         let expected_fast = super::super::lz4::compress_fast(&payload, 1, 0, super::super::lz4::Version::V1_8_3);
-        let got_fast = restore_lz4(&payload, None, expected_fast.len(), opt_fast, false).unwrap();
+        let got_fast = restore_lz4(&payload, None, expected_fast.len(), opt_fast, false, &learned_none).unwrap();
         assert_eq!(got_fast, expected_fast);
 
         // LZ4HC_CODEC (sub=1, level=6, block_kb=0)
         let opt_hc: i32 = 1 | (6 << 3);
         let expected_hc = super::super::lz4::compress_hc(&payload, 6, 0, super::super::lz4::Version::V1_8_3);
-        let got_hc = restore_lz4(&payload, None, expected_hc.len(), opt_hc, false).unwrap();
+        let got_hc = restore_lz4(&payload, None, expected_hc.len(), opt_hc, false, &learned_none).unwrap();
         assert_eq!(got_hc, expected_hc);
 
         // LZ4F_CODEC (sub=2, level=4, block_mode=1, block_size_id=4 => raw 0)
         let opt_frame: i32 = 2 | (4 << 3) | (1 << 14);
         let expected_frame = super::super::lz4::compress_frame(&payload, 4, 4, 1, super::super::lz4::Version::V1_8_3).unwrap();
-        let got_frame = restore_lz4(&payload, None, expected_frame.len(), opt_frame, false).unwrap();
+        let got_frame = restore_lz4(&payload, None, expected_frame.len(), opt_frame, false, &learned_none).unwrap();
         assert_eq!(got_frame, expected_frame);
 
         // Patched stream (bit 31 = 1) using Zstd dictionary patch against recompressed base
@@ -1469,7 +1614,7 @@ pub(crate) mod tests {
         let mut comp = zstd::bulk::Compressor::with_dictionary(1, &expected_fast).unwrap();
         let patch = comp.compress(&target).unwrap();
         let opt_patched: i32 = opt_fast | (1i32 << 31);
-        let got_patched = restore_lz4(&payload, Some(&patch), target.len(), opt_patched, false).unwrap();
+        let got_patched = restore_lz4(&payload, Some(&patch), target.len(), opt_patched, false, &learned_none).unwrap();
         assert_eq!(got_patched, target);
     }
 

@@ -542,7 +542,7 @@ fn classify_lz4_entry(method: &str, sh: &StreamHeader) -> Lz4EntryClass {
 /// others until the size matches (the archive CRC validates the result). Patched streams
 /// carry no size check and use the learned release.
 fn restore_lz4(input: &[u8], ext: Option<&[u8]>, old_size: usize, option: i32, legacy_v05: bool, learned: &AtomicUsize) -> Result<Vec<u8>> {
-    use super::lz4::{self, Version as Lz4Version};
+    use super::lz4::Version as Lz4Version;
     let compress = |version: Lz4Version| lz4_compress_for_option(input, option, legacy_v05, version);
     let learned_idx = learned.load(Ordering::Relaxed);
     let first_idx = if learned_idx != LZ4_VERSION_UNKNOWN {

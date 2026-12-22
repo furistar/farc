@@ -1,3 +1,4 @@
+pub mod bink;
 pub mod brotli;
 pub mod brunsli;
 pub mod bsdiff;

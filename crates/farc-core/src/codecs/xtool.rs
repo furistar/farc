@@ -101,6 +101,7 @@ enum RestorerFamily {
     Zlib,
     Lz4,
     Zstd,
+    Bink,
     Unsupported(u8),
 }
 
@@ -146,6 +147,7 @@ fn resolve_codec_family(codec_id: u8, method: &str) -> RestorerFamily {
                 RestorerFamily::Unsupported(codec_id)
             }
         }
+        4 if method.to_ascii_lowercase().contains("bink") => RestorerFamily::Bink,
         8 if has_lz4 => RestorerFamily::Lz4,
         9 | 10 if has_zstd => RestorerFamily::Zstd,
         _ => RestorerFamily::Unsupported(codec_id),
@@ -438,6 +440,7 @@ fn restore_stream(
         }
         RestorerFamily::Lz4 => restore_lz4(input, ext, old_size, sh.option, legacy_v05, learned),
         RestorerFamily::Zstd => restore_zstd(input, old_size, sh.option),
+        RestorerFamily::Bink => super::bink::restore_bink(input, ext, old_size, sh.option),
         RestorerFamily::Unsupported(id) => Err(FarcError::UnsupportedCodec(format!(
             "xtool:codec_id_{id}"
         ))),
